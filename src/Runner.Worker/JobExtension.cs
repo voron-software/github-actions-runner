@@ -81,6 +81,12 @@ namespace GitHub.Runner.Worker
                     context.Start();
                     context.Debug($"Starting: Set up job");
                     context.Output($"Current runner version: '{BuildConstants.RunnerPackage.Version}'");
+                    // Resolving here fails 'Set up job' on an invalid override instead of first failing in some later action step.
+                    var resultsUrlOverride = ResultsUrlOverride.Resolve(Environment.GetEnvironmentVariable(ResultsUrlOverride.EnvironmentVariable), null);
+                    if (resultsUrlOverride != null)
+                    {
+                        context.Output($"{ResultsUrlOverride.EnvironmentVariable} is active: actions get ACTIONS_RESULTS_URL on host '{new Uri(resultsUrlOverride).Host}'");
+                    }
 
                     var setting = HostContext.GetService<IConfigurationStore>().GetSettings();
                     var credFile = HostContext.GetConfigFile(WellKnownConfigFile.Credentials);

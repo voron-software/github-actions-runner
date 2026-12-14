@@ -10,6 +10,7 @@ using GitHub.DistributedTask.Pipelines;
 using GitHub.DistributedTask.Pipelines.ContextData;
 using GitHub.DistributedTask.WebApi;
 using GitHub.Runner.Common;
+using GitHub.Runner.Common.Util;
 using GitHub.Runner.Sdk;
 using GitHub.Runner.Worker;
 using GitHub.Runner.Worker.Container;
@@ -224,6 +225,89 @@ namespace GitHub.Runner.Common.Tests.Worker
             }
         }
 
+        private const string JobResultsUrl = "https://results-receiver.actions.githubusercontent.com/";
+        private const string OverrideResultsUrl = "http://cache.internal:3000/";
+
+        [Fact]
+        [Trait("Level", "L0")]
+        [Trait("Category", "Worker")]
+        public async Task RunAsync_ExportsJobResultsUrl_WhenOverrideUnset()
+        {
+            using (TestHostContext hc = CreateTestContext())
+            {
+                var environment = await WithResultsUrlOverride(null, () => RunNodeScriptActionHandlerAsync(hc, new Dictionary<string, VariableValue>()));
+
+                Assert.Equal(JobResultsUrl, environment["ACTIONS_RESULTS_URL"]);
+            }
+        }
+
+        [Fact]
+        [Trait("Level", "L0")]
+        [Trait("Category", "Worker")]
+        public async Task RunAsync_ExportsOverrideResultsUrl_WhenOverrideSet()
+        {
+            using (TestHostContext hc = CreateTestContext())
+            {
+                var environment = await WithResultsUrlOverride(OverrideResultsUrl, () => RunNodeScriptActionHandlerAsync(hc, new Dictionary<string, VariableValue>()));
+
+                Assert.Equal(OverrideResultsUrl, environment["ACTIONS_RESULTS_URL"]);
+            }
+        }
+
+        [Fact]
+        [Trait("Level", "L0")]
+        [Trait("Category", "Worker")]
+        public async Task ContainerRunAsync_ExportsJobResultsUrl_WhenOverrideUnset()
+        {
+            // Container actions only run on Linux; RunAsync throws on other platforms.
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                return;
+            }
+
+            using (TestHostContext hc = CreateTestContext())
+            {
+                var container = await WithResultsUrlOverride(null, () => RunContainerActionHandlerAsync(hc, new Dictionary<string, VariableValue>()));
+
+                Assert.Equal(JobResultsUrl, container.ContainerEnvironmentVariables["ACTIONS_RESULTS_URL"]);
+            }
+        }
+
+        [Fact]
+        [Trait("Level", "L0")]
+        [Trait("Category", "Worker")]
+        public async Task ContainerRunAsync_ExportsOverrideResultsUrl_WhenOverrideSet()
+        {
+            // Container actions only run on Linux; RunAsync throws on other platforms.
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+            {
+                return;
+            }
+
+            using (TestHostContext hc = CreateTestContext())
+            {
+                var container = await WithResultsUrlOverride(OverrideResultsUrl, () => RunContainerActionHandlerAsync(hc, new Dictionary<string, VariableValue>()));
+
+                Assert.Equal(OverrideResultsUrl, container.ContainerEnvironmentVariables["ACTIONS_RESULTS_URL"]);
+            }
+        }
+
+        // The handlers read the override from the process environment, which other test classes share
+        // while running in parallel; only ever set valid values here and always restore the original.
+        private static async Task<T> WithResultsUrlOverride<T>(string value, Func<Task<T>> action)
+        {
+            var original = Environment.GetEnvironmentVariable(ResultsUrlOverride.EnvironmentVariable);
+            Environment.SetEnvironmentVariable(ResultsUrlOverride.EnvironmentVariable, value);
+            try
+            {
+                return await action();
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(ResultsUrlOverride.EnvironmentVariable, original);
+            }
+        }
+
         private async Task<ContainerInfo> RunContainerActionHandlerAsync(TestHostContext hc, IDictionary<string, VariableValue> variables)
         {
             // Route through the container-hooks path so the handler skips docker build/run.
@@ -247,7 +331,8 @@ namespace GitHub.Runner.Common.Tests.Worker
                     {
                         Scheme = "Test",
                         Parameters = { { "AccessToken", "token" } }
-                    }
+                    },
+                    Data = { { "ResultsServiceUrl", JobResultsUrl } }
                 }
             };
 
@@ -301,7 +386,8 @@ namespace GitHub.Runner.Common.Tests.Worker
                     {
                         Scheme = "Test",
                         Parameters = { { "AccessToken", "token" } }
-                    }
+                    },
+                    Data = { { "ResultsServiceUrl", JobResultsUrl } }
                 }
             };
 

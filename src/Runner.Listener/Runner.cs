@@ -625,7 +625,12 @@ namespace GitHub.Runner.Listener
                             HostContext.WritePerfCounter($"MessageReceived_{message.MessageType}");
                             if (string.Equals(message.MessageType, AgentRefreshMessage.MessageType, StringComparison.OrdinalIgnoreCase))
                             {
-                                if (autoUpdateInProgress == false)
+                                if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable(ResultsUrlOverride.EnvironmentVariable)))
+                                {
+                                    // Self-update installs the upstream package, which would silently drop the override; ship a new fork release instead.
+                                    Trace.Info($"Refresh message received, skip autoupdate since {ResultsUrlOverride.EnvironmentVariable} is set.");
+                                }
+                                else if (autoUpdateInProgress == false)
                                 {
                                     autoUpdateInProgress = true;
                                     AgentRefreshMessage runnerUpdateMessage = JsonUtility.FromString<AgentRefreshMessage>(message.Body);
@@ -662,7 +667,12 @@ namespace GitHub.Runner.Listener
                             }
                             else if (string.Equals(message.MessageType, RunnerRefreshMessage.MessageType, StringComparison.OrdinalIgnoreCase))
                             {
-                                if (autoUpdateInProgress == false)
+                                if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable(ResultsUrlOverride.EnvironmentVariable)))
+                                {
+                                    // Self-update installs the upstream package, which would silently drop the override; ship a new fork release instead.
+                                    Trace.Info($"Refresh message received, skip autoupdate since {ResultsUrlOverride.EnvironmentVariable} is set.");
+                                }
+                                else if (autoUpdateInProgress == false)
                                 {
                                     autoUpdateInProgress = true;
                                     RunnerRefreshMessage brokerRunnerUpdateMessage = JsonUtility.FromString<RunnerRefreshMessage>(message.Body);
