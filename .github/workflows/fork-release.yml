@@ -1,0 +1,277 @@
+# The fork's own release: upstream's released tag plus the fork's own commits, built into the linux-x64 runner package the way
+# upstream's release.yml and build.yml do it, and on a dispatch from main published as a GitHub release of this repository.
+# Upstream's release.yml ("Runner CD") is not used here: it publishes every platform under upstream's own tag names. Tag scheme,
+# consumer pins and the procedure: docs/release/fork-releases.md.
+name: Fork release
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: Upstream release tag to build on, vX.Y.Z
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  # Every dispatch shares one group, so two publishes never race for the same release number; pull requests are cancelled by newer pushes.
+  group: fork-release-${{ github.event_name == 'workflow_dispatch' && 'publish' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUNTIME: linux-x64
+  UPSTREAM_URL: https://github.com/actions/runner.git
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      release: ${{ steps.release.outputs.release }}
+    steps:
+      - name: Refuse to publish from any ref but main
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::A release is published only from main, not from $GITHUB_REF"
+          exit 1
+
+      # A pull request is a dry run on upstream's latest release, so a change to the fork is proven against what would ship next.
+      - name: Choose the upstream release
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ $EVENT == workflow_dispatch ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$(gh api repos/actions/runner/releases/latest --jq .tag_name)"
+          fi
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Upstream tag must be vX.Y.Z: $tag"; exit 1; }
+          state="$(gh api "repos/actions/runner/releases/tags/$tag" --jq '"\(.draft) \(.prerelease)"')" \
+            || { echo "::error::actions/runner has no release $tag"; exit 1; }
+          [[ $state == "false false" ]] || { echo "::error::$tag is a draft or pre-release upstream"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+          echo "Upstream release: $tag"
+
+      # The next N not used by a tag or by a branch an earlier, failed publish left behind.
+      - name: Pick the release number
+        id: release
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          last="$(git ls-remote --refs "$REPO_URL" "refs/tags/v$VERSION.*" "refs/heads/fork-release/v$VERSION.*" \
+            | sed -nE "s#^[0-9a-f]+\trefs/(tags|heads/fork-release)/v${VERSION//./\\.}\.([0-9]+)\$#\2#p" | sort -n | tail -n1)"
+          release="$VERSION.$(( ${last:-0} + 1 ))"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "Fork release: v$release"
+
+  build:
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.assemble.outputs.commit }}
+    env:
+      TAG: ${{ needs.preflight.outputs.tag }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      RELEASE: ${{ needs.preflight.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The pull request's head, not GitHub's merge commit: the fork's commits are read from its history.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Upstream's tag and main come from upstream itself: anyone with push access here could create a tag with an upstream name,
+      # and upstream's later tags are not copied into a fork anyway.
+      - name: Assemble upstream's tag plus the fork's commits
+        id: assemble
+        run: |
+          fork_head="$(git rev-parse HEAD)"
+          git fetch --no-tags --quiet "$UPSTREAM_URL" "+refs/tags/$TAG:refs/upstream/tag" "+refs/heads/main:refs/upstream/main"
+          git switch --quiet --detach refs/upstream/tag
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          # The fork's release tooling (these workflows and their document) is not part of a release, and the workflow token could
+          # not push a branch that adds workflow files anyway.
+          tooling='^(\.github/workflows/fork-[^/]+\.yml|docs/release/fork-releases\.md)$'
+          touched="$RUNNER_TEMP/touched.txt"
+          : > "$touched"
+          picked=0
+          echo "| Commit | Subject | Result |" > "$RUNNER_TEMP/commits.md"
+          echo "| --- | --- | --- |" >> "$RUNNER_TEMP/commits.md"
+          for c in $(git rev-list --no-merges --reverse refs/upstream/main.."$fork_head"); do
+            subject="$(git log -1 --format=%s "$c")"
+            files="$(git diff-tree --no-commit-id --name-only -r "$c")"
+            if ! grep -qvE "$tooling" <<< "$files"; then
+              result="skipped: release tooling only"
+            elif grep -qE "$tooling" <<< "$files"; then
+              echo "::error::$c ($subject) mixes release tooling with runner changes; split it"
+              exit 1
+            elif grep -q '^\.github/workflows/' <<< "$files"; then
+              echo "::error::$c ($subject) changes upstream workflows, which a release branch cannot carry"
+              exit 1
+            else
+              before="$(git rev-parse HEAD)"
+              if ! git cherry-pick -x --empty=drop "$c" > /dev/null; then
+                git cherry-pick --abort || true
+                echo "::error::$c ($subject) does not apply to $TAG; port the fork's patch on main (docs/release/fork-releases.md)"
+                exit 1
+              fi
+              if [[ $(git rev-parse HEAD) == "$before" ]]; then
+                result="dropped: already in $TAG"
+              else
+                result="picked as $(git rev-parse --short HEAD)"
+                picked=$((picked + 1))
+                echo "$files" >> "$touched"
+              fi
+            fi
+            echo "| ${c:0:12} | $subject | $result |" >> "$RUNNER_TEMP/commits.md"
+          done
+          (( picked > 0 )) || { echo "::error::No fork commit to release on $TAG"; exit 1; }
+
+          runner_version="$(tr -d '[:space:]' < src/runnerversion)"
+          [[ $runner_version == "$VERSION" ]] || { echo "::error::src/runnerversion is $runner_version, not $VERSION"; exit 1; }
+          unexpected="$(git diff --name-only refs/upstream/tag HEAD | grep -vxFf "$touched" || true)"
+          [[ -z $unexpected ]] || { echo "::error::Files differ from $TAG that no fork commit touches: $unexpected"; exit 1; }
+
+          git branch assembled
+          git bundle create "$RUNNER_TEMP/assembled.bundle" assembled ^refs/upstream/tag
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          {
+            echo "### $TAG plus the fork's commits"
+            echo
+            cat "$RUNNER_TEMP/commits.md"
+            echo
+            echo '```'
+            git diff --stat refs/upstream/tag HEAD
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The same three dev.sh steps, in the same order, as upstream's build.yml; release.yml runs layout and package only.
+      - name: Build & Layout Release
+        working-directory: src
+        run: ./dev.sh layout Release "$RUNTIME"
+
+      - name: L0
+        working-directory: src
+        run: ./dev.sh test
+
+      - name: Package Release
+        working-directory: src
+        run: ./dev.sh package Release "$RUNTIME"
+
+      # dev.sh names the package after what Runner.Listener reports, so this also proves the runner reports upstream's version.
+      # The fork's asset name carries the release number, so a second release on the same upstream version has its own name.
+      - name: Name the package and compute its sha256
+        run: |
+          built="_package/actions-runner-$RUNTIME-$VERSION.tar.gz"
+          [[ -f $built ]] || { echo "::error::expected $built"; ls -l _package; exit 1; }
+          asset="actions-runner-$RUNTIME-$RELEASE.tar.gz"
+          mkdir "$RUNNER_TEMP/release"
+          mv "$built" "$RUNNER_TEMP/release/$asset"
+          mv "$RUNNER_TEMP/assembled.bundle" "$RUNNER_TEMP/release/"
+          cd "$RUNNER_TEMP/release"
+          sha256sum "$asset" > "$asset.sha256"
+          cat "$asset.sha256"
+          tar -tzf "$asset" > "$RUNNER_TEMP/contents.txt"
+          for f in ./config.sh ./run.sh ./bin/Runner.Listener ./bin/installdependencies.sh; do
+            grep -qxF "$f" "$RUNNER_TEMP/contents.txt" || { echo "::error::$asset lacks $f"; exit 1; }
+          done
+          echo "Entries: $(wc -l < "$RUNNER_TEMP/contents.txt")"
+          {
+            echo "### actions-runner-$RUNTIME-$RELEASE"
+            echo
+            echo "Runner version $VERSION, $(wc -l < "$RUNNER_TEMP/contents.txt") entries, sha256 \`$(cut -d' ' -f1 "$asset.sha256")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runner-package-${{ env.RUNTIME }}
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [preflight, build]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.preflight.outputs.tag }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      RELEASE: ${{ needs.preflight.outputs.release }}
+      COMMIT: ${{ needs.build.outputs.commit }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # The fork's history is fetched so the push below sends only the assembled commits, not upstream's history again.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: runner-package-${{ env.RUNTIME }}
+          path: ${{ runner.temp }}/release
+
+      - name: Verify the package against its sha256
+        working-directory: ${{ runner.temp }}/release
+        run: sha256sum --check "actions-runner-$RUNTIME-$RELEASE.tar.gz.sha256"
+
+      # Consumers pin a release by tag and digest, so neither the tag nor its branch is ever moved or reused. `gh release create`
+      # would silently attach to an existing tag, hence the explicit check.
+      - name: Refuse a tag or branch that already exists
+        run: |
+          existing="$(git ls-remote origin "refs/tags/v$RELEASE" "refs/heads/fork-release/v$RELEASE")"
+          [[ -z $existing ]] || { echo "::error::Already exists: $existing"; exit 1; }
+
+      # The tag must point at a commit in this repository, so the assembled commits are pushed as a branch of their own.
+      - name: Push the assembled commits
+        run: |
+          git fetch --no-tags --quiet "$UPSTREAM_URL" "+refs/tags/$TAG:refs/upstream/tag"
+          git fetch --quiet "$RUNNER_TEMP/release/assembled.bundle" "assembled:refs/fork-release/assembled"
+          [[ $(git rev-parse refs/fork-release/assembled) == "$COMMIT" ]] || { echo "::error::Bundle does not hold $COMMIT"; exit 1; }
+          git push origin "$COMMIT:refs/heads/fork-release/v$RELEASE"
+
+      - name: Create the release
+        working-directory: ${{ runner.temp }}/release
+        env:
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          asset="actions-runner-$RUNTIME-$RELEASE.tar.gz"
+          sha="$(cut -d' ' -f1 "$asset.sha256")"
+          cat > "$RUNNER_TEMP/notes.md" <<NOTES
+          Runner $VERSION: [upstream $TAG](https://github.com/actions/runner/releases/tag/$TAG) plus this fork's commits, built from $COMMIT (branch \`fork-release/v$RELEASE\`). Linux x64 only.
+
+          - $asset: \`$sha\`
+
+          The runner reports version $VERSION. How to pin it: [fork releases]($SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/docs/release/fork-releases.md).
+          NOTES
+          gh release create "v$RELEASE" --target "$COMMIT" --title "v$RELEASE" --notes-file "$RUNNER_TEMP/notes.md" "$asset" "$asset.sha256"
+          {
+            echo "### Published v$RELEASE"
+            echo
+            echo '```'
+            echo "RUNNER_RELEASE=$RELEASE"
+            echo "RUNNER_SHA256=$sha"
+            echo '```'
+            echo
+            echo "$SERVER_URL/$GH_REPO/releases/tag/v$RELEASE"
+          } >> "$GITHUB_STEP_SUMMARY"
