@@ -1,0 +1,42 @@
+# Fails when upstream has a runner release that this fork has not released yet. GitHub stops assigning jobs to runners that are
+# too far behind upstream, and the fork's runners do not update themselves, so a missed upstream release ends in runners that
+# get no jobs. This only detects: bringing the release in is a person's pull request (docs/release/fork-releases.md).
+name: Fork upstream check
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Compare the latest upstream and fork releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORK: ${{ github.repository }}
+        run: |
+          upstream_tag="$(gh api repos/actions/runner/releases/latest --jq .tag_name)"
+          upstream_date="$(gh api repos/actions/runner/releases/latest --jq .published_at)"
+          upstream="${upstream_tag#v}"
+          # The fork's tags are vX.Y.Z.N; the upstream version is X.Y.Z. Drafts and pre-releases do not count.
+          fork="$(gh api "repos/$FORK/releases" --paginate \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
+            | sed -nE 's/^v([0-9]+\.[0-9]+\.[0-9]+)\.[0-9]+$/\1/p' | sort -V | tail -n1)"
+          age_days=$(( ( $(date +%s) - $(date -d "$upstream_date" +%s) ) / 86400 ))
+          {
+            echo "Upstream latest: $upstream (published $upstream_date, $age_days days ago)"
+            echo
+            echo "Fork latest: ${fork:-none}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ -z $fork ]] || [[ "$(printf '%s\n%s\n' "$fork" "$upstream" | sort -V | tail -n1)" != "$fork" ]]; then
+            echo "::error::Upstream runner $upstream ($age_days days old) is not released by this fork (latest: ${fork:-none}); see docs/release/fork-releases.md"
+            exit 1
+          fi
+          echo "Fork is up to date with upstream $upstream"
