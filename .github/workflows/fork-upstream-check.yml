@@ -1,6 +1,6 @@
 # Fails when upstream has a runner release that this fork has not released yet. GitHub stops assigning jobs to runners that are
 # too far behind upstream, and the fork's runners do not update themselves, so a missed upstream release ends in runners that
-# get no jobs. This only detects: bringing the release in is a person's pull request (docs/release/fork-releases.md).
+# get no jobs. This only detects: a person dispatches the Fork release workflow with the new tag (docs/release/fork-releases.md).
 name: Fork upstream check
 
 on:
@@ -36,7 +36,7 @@ jobs:
             echo "Fork latest: ${fork:-none}"
           } >> "$GITHUB_STEP_SUMMARY"
           if [[ -z $fork ]] || [[ "$(printf '%s\n%s\n' "$fork" "$upstream" | sort -V | tail -n1)" != "$fork" ]]; then
-            echo "::error::Upstream runner $upstream ($age_days days old) is not released by this fork (latest: ${fork:-none}); see docs/release/fork-releases.md"
+            echo "::error::Upstream runner $upstream ($age_days days old) is not released by this fork (latest: ${fork:-none}); dispatch Fork release with upstream_tag v$upstream (docs/release/fork-releases.md)"
             exit 1
           fi
           echo "Fork is up to date with upstream $upstream"

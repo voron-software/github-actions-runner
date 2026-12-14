@@ -4,13 +4,15 @@ This repository is a fork of the GitHub Actions runner that publishes its own li
 [Fork release workflow](../../.github/workflows/fork-release.yml). Upstream's own release workflow (`release.yml`, "Runner CD")
 is not used.
 
+A fork release is exactly one upstream release tag plus the fork's own commits, never the fork's `main` as it stands.
+
 ## What the fork changes
 
 | Change | Effect |
 | --- | --- |
 | `ACTIONS_RUNNER_RESULTS_URL_OVERRIDE` in the runner's environment | Actions receive its value as `ACTIONS_RESULTS_URL` instead of the one the service sends, so an action cache service of our own takes the cache traffic |
 | Self-update skipped while that variable is set | A runner that uses the override never replaces itself with an upstream build |
-| The release workflows and this document | New files only, so upstream merges do not conflict |
+| The release workflows and this document | New files only; they are not part of a release |
 
 `src/runnerversion` is never changed: the runner reports upstream's version, which is what GitHub checks to decide whether a
 runner is too old to get jobs.
@@ -24,12 +26,14 @@ runner is too old to get jobs.
 | Digest | `actions-runner-linux-x64-X.Y.Z.N.tar.gz.sha256`, in `sha256sum` format | |
 | Version the runner reports | `X.Y.Z` | `2.339.0` |
 
-`X.Y.Z` is the upstream version in `src/runnerversion`; `N` counts the fork's releases of that version, from 1. The workflow picks
+`X.Y.Z` is the upstream release tag the release is built on, and equals `src/runnerversion` in the release's tree; `N` counts the fork's releases of that version, from 1. The workflow picks
 the next free `N` itself. The package has the same layout as upstream's linux-x64 asset: it is made by the same `dev.sh layout`
 and `dev.sh package` steps, so it unpacks into `bin/`, `externals/`, `config.sh`, `run.sh` and the rest exactly as upstream's does.
 
-A tag is never moved, deleted or reused, because consumers pin a release by its digest. A change to the fork on the same upstream
-version is a new release with the next `N`.
+Each release's tag points at a commit on its own branch, `fork-release/vX.Y.Z.N`, which holds the assembled commits. A tag and its
+branch are never moved, deleted or reused, because consumers pin a release by its digest. A change to the fork on the same
+upstream version is a new release with the next `N`. A publish that pushed its branch but failed to create the release leaves the
+branch behind, and the next run takes the next `N`.
 
 ### Why this scheme
 
@@ -73,35 +77,50 @@ The Renovate custom manager matches the four-part value, looks the release up in
 }
 ```
 
+## How a release is assembled
+
+The workflow builds from a tree it assembles, not from a branch of this repository:
+
+1. It checks out upstream's release tag `vX.Y.Z`, fetched from actions/runner itself.
+2. It takes the fork's own commits: the non-merge commits reachable from this repository's `main` (from the pull request's head
+   on a pull request run) and not from actions/runner's `main`, fetched in the same run, oldest first.
+3. It skips commits that touch only the release tooling (the `fork-*` workflows and this document) and cherry-picks the rest in
+   order. A commit that mixes tooling with runner changes, or changes upstream's workflows, fails the run; so does a commit that
+   does not apply, naming it. A commit that has become empty because upstream already has it is dropped.
+4. It checks that `src/runnerversion` equals `X.Y.Z` and that every file differing from the tag was touched by a picked commit,
+   and writes the picked commits and the diffstat against the tag to the job summary.
+5. It builds, runs the L0 tests and packages that tree with `dev.sh`, as upstream's build does.
+
+A pull request run is a dry run on upstream's latest release and publishes nothing. A dispatch from `main` also pushes the
+assembled commits as `fork-release/vX.Y.Z.N` and creates the release on that commit.
+
+## What `main` is for
+
+`main` holds the fork's own commits on top of an upstream `main` commit, and is the source the workflow reads them from. It does
+not have to contain any upstream release tag, and it is not what ships.
+
+- Keep each fork change in commits of its own, with runner changes and release tooling in separate commits, and merge pull
+  requests into `main` by squash or rebase: merge commits are not cherry-picked, so a conflict resolved inside one would be lost.
+- Bringing upstream's `main` into `main` changes nothing that ships, because upstream's commits are never picked, so it is not
+  part of the release procedure. Do it only when porting a fork commit is easier on a newer upstream base; the ported commit still
+  has to apply to the upstream tag being released, which the pull request's dry run checks against upstream's latest release.
+
 ## Bringing in an upstream release
 
 GitHub stops assigning jobs to a runner whose version is too far behind upstream's latest release, roughly 30 days. The fork's
-runners do not update themselves, so each upstream release has to be merged, released and rolled out to consumers within days.
-The [Fork upstream check workflow](../../.github/workflows/fork-upstream-check.yml) runs daily and fails while upstream's latest
-release has no fork release.
+runners do not update themselves, so each upstream release has to be released here and rolled out to consumers within days. The
+[Fork upstream check workflow](../../.github/workflows/fork-upstream-check.yml) runs daily and fails while upstream's latest
+release has no fork release. Every pull request also runs the assembly against upstream's latest release, so a patch that stops
+applying shows up there first.
 
-Upstream tags each release on a release branch (`releases/mNNN`), not on its `main`, so the fork merges the tag:
-
-1. Merge the upstream tag into a branch off `main` and resolve any conflicts with the fork's changes:
-
-   ```bash
-   git fetch upstream tag vX.Y.Z --no-tags
-   git switch -c sync/vX.Y.Z origin/main
-   git merge --no-ff vX.Y.Z
-   git push origin sync/vX.Y.Z
-   ```
-
-2. Open a pull request into `main` of this repository. The Fork release workflow builds, tests and packages it, and warns if the
-   commit does not contain the upstream tag.
-3. Merge the pull request **with a merge commit**. A squash or rebase merge leaves the upstream tag out of `main`'s history, and
-   the publish step then refuses to run.
-4. Run the Fork release workflow on `main` (Actions, Fork release, Run workflow). It refuses any other ref, checks that `main`
-   contains upstream's tag `vX.Y.Z`, builds and tests again, and creates release `vX.Y.Z.N` with the package and its digest. The
-   job summary shows the two values to pin.
-5. Bump the pin in each consumer.
+1. Run the Fork release workflow on `main` (Actions, Fork release, Run workflow) with `upstream_tag` set to the new release, for
+   example `v2.340.0`. It must be a published, non-pre-release upstream release.
+2. If the cherry-pick fails, port the named commit on `main` through a pull request whose run shows the assembly succeeding,
+   then dispatch again.
+3. The job summary shows `RUNNER_RELEASE` and `RUNNER_SHA256`. Bump the pin in each consumer.
 
 ## Limits
 
 - Linux x64 only; upstream's other platforms are not built.
 - The package is not signed, as upstream's linux packages are not; its integrity rests on the pinned sha256 and on the release
-  being created only by this workflow on `main`.
+  being created only by this workflow from `main`.
